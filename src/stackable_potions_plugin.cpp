@@ -27,7 +27,7 @@ static constexpr D2RL::PluginInfo StackablePotionsPluginInfo {
 	.abiVersion  = D2RL_PLUGIN_ABI_VERSION,
 	.id          = "stackable-potions",
 	.name        = "Stackable Potions",
-	.version     = "0.2.0",
+	.version     = "0.3.1",
 	.author      = "Juan",
 	.description = "Drinking from a potion stack uses one potion, and loose potions merge into stacks.",
 	.flags       = D2RL::PluginFlags::Client,
@@ -53,7 +53,22 @@ log_actions = false
 // goes back to the inventory instead of the belt.
 using SendClientGameplayPacketFn = void(__cdecl*)(const uint8_t* data, uint32_t size) noexcept;
 
-static constexpr uint8_t SendClientGameplayPacketPrologue[] = { 0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x50 };
+static constexpr uint8_t SendClientGameplayPacketPrologue131[] = { 0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x50 };
+static constexpr uint8_t SendClientGameplayPacketThunk142[]    = { 0x45, 0x31, 0xC0, 0xE9 };
+static constexpr uint8_t SendClientGameplayPacketImpl142[]     = { 0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00 };
+
+static auto IsExpectedSendPacketPrologue(const uint8_t* address) noexcept -> bool {
+	if (std::memcmp(address, SendClientGameplayPacketPrologue131, sizeof(SendClientGameplayPacketPrologue131)) == 0) {
+		return true;
+	}
+	if (std::memcmp(address, SendClientGameplayPacketThunk142, sizeof(SendClientGameplayPacketThunk142)) == 0) {
+		int32_t disp = 0;
+		std::memcpy(&disp, address + 4, sizeof(disp));
+		const uint8_t* target = address + 8 + disp;
+		return std::memcmp(target, SendClientGameplayPacketImpl142, sizeof(SendClientGameplayPacketImpl142)) == 0;
+	}
+	return false;
+}
 static constexpr uint8_t PacketCursorToBeltSlot             = 0x23; // [id][itemId u32][slot u32], 9 bytes
 
 static constexpr int BeltColumns = 4;
@@ -267,7 +282,7 @@ static void LoadConfig() noexcept {
 static auto ResolveSendPacket() noexcept -> SendClientGameplayPacketFn {
 	const HMODULE core    = GetModuleHandleW(L"D2RCore.dll");
 	const auto    address = core != nullptr ? reinterpret_cast<const uint8_t*>(GetProcAddress(core, "SendClientGameplayPacket")) : nullptr;
-	if (address == nullptr || std::memcmp(address, SendClientGameplayPacketPrologue, sizeof(SendClientGameplayPacketPrologue)) != 0) {
+	if (address == nullptr || !IsExpectedSendPacketPrologue(address)) {
 		plugin->LogWarn("SendClientGameplayPacket is missing or changed in this D2RLoader build. Drunk belt stacks go back to the inventory.");
 		return nullptr;
 	}
@@ -543,23 +558,55 @@ static auto FreeBeltSlot(const StoredPotion& drunk, int maxRow, const Snapshot& 
 	return -1;
 }
 
+static auto BeltPotionAt(const Snapshot& snapshot, int slot) noexcept -> const StoredPotion* {
+	for (int index = 0; index < snapshot.count; ++index) {
+		const StoredPotion& potion = snapshot.potions[index];
+		if (potion.container == D2RL::Items::ItemContainer::Belt && BeltSlot(potion.x, potion.y) == slot) {
+			return &potion;
+		}
+	}
+	return nullptr;
+}
+
+static auto SetQuantity(D2RL::PlayerHandle player, D2RL::ItemHandle item, uint32_t quantity) noexcept -> bool {
+	const D2RL::Items::ItemEdit edit {
+		.structSize = D2RL::Items::ItemEditSize,
+		.fields     = D2RL::Items::EditFieldBit(D2RL::Items::EditField::Quantity),
+		.quantity   = quantity,
+	};
+	return items->editItem(plugin, player, item, &edit) == D2RL::Items::Result::Success;
+}
+
 // The item service cannot create items in the belt, so a drunk belt stack is
 // created on the cursor and the server is asked to put it in a free slot of the
 // same column. A drunk inventory stack goes back to the cell it used. Returns
 // true when the restored stack took the cursor.
+//
+// D2R moves the potions above a drunk one down a row, so the restored stack
+// would land on top and the next drink would use another stack. When the stack
+// that moved down is the same potion, it takes the drunk stack's quantity
+// instead, and the new stack on top gets its old quantity. The bottom stack
+// then keeps going down until it is empty.
 static auto RestoreStack(D2RL::PlayerHandle player, const StoredPotion& drunk, int maxRow, const Snapshot& now, bool cursorFree) noexcept -> bool {
 	using D2RL::Items::ItemContainer;
 	using D2RL::Items::Placement;
 
-	const uint32_t quantity = static_cast<uint32_t>(drunk.quantity - 1);
-	char           code[5] {};
-	auto           result = D2RL::Items::Result::Unsupported;
-	const char*    where  = "";
-	bool           onCursor = false;
+	uint32_t            quantity = static_cast<uint32_t>(drunk.quantity - 1);
+	char                code[5] {};
+	auto                result   = D2RL::Items::Result::Unsupported;
+	const char*         where    = "";
+	bool                onCursor = false;
+	const StoredPotion* movedDown = nullptr;
 
 	if (drunk.container == ItemContainer::Belt) {
 		const int slot = FreeBeltSlot(drunk, maxRow, now);
 		if (slot >= 0 && sendPacket != nullptr && cursorFree) {
+			const int           drunkSlot = BeltSlot(drunk.x, drunk.y);
+			const StoredPotion* below     = slot != drunkSlot ? BeltPotionAt(now, drunkSlot) : nullptr;
+			if (below != nullptr && below->code == drunk.code && below->quantity > 0 && SetQuantity(player, below->handle, quantity)) {
+				movedDown = below;
+				quantity  = static_cast<uint32_t>(below->quantity);
+			}
 			D2RL::ItemHandle handle = D2RL::InvalidItemHandle;
 			result                  = CreateStack(player, drunk, quantity, ItemContainer::Cursor, Placement::Automatic, 0, 0, &handle);
 			onCursor                = result == D2RL::Items::Result::Success;
@@ -584,7 +631,13 @@ static auto RestoreStack(D2RL::PlayerHandle player, const StoredPotion& drunk, i
 	}
 
 	if (result != D2RL::Items::Result::Success) {
+		if (movedDown != nullptr && !SetQuantity(player, movedDown->handle, quantity)) {
+			Logf(true, "Could not undo a stack size change on %s. Check the belt.", CodeText(drunk.code, code));
+		}
 		Logf(true, "Could not put back %u %s after a drink (result %u). Make room in the inventory.", quantity, CodeText(drunk.code, code), static_cast<uint32_t>(result));
+	} else if (movedDown != nullptr && onCursor && config.logActions) {
+		Logf(false, "Drank one %s from a stack of %d; the bottom stack now holds %d and a stack of %u went on top.", CodeText(drunk.code, code), drunk.quantity, drunk.quantity - 1,
+		     quantity);
 	} else if (config.logActions) {
 		Logf(false, "Drank one %s from a stack of %d; put %u back in the %s.", CodeText(drunk.code, code), drunk.quantity, quantity, where);
 	}

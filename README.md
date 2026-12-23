@@ -15,7 +15,7 @@ It has two parts, and you need both:
 
 Download `StackablePotions.zip` from the [latest release](../../releases/latest).
 
-1. Install [D2RLoader](https://d2rloader.net). Tested with 1.3.1-beta.
+1. Install [D2RLoader](https://d2rloader.net). Tested with 1.3.1-beta and 1.4.2-beta (D2R 3.4.95032).
 2. Copy `d2rl-stackable-potions.dll` into `<game folder>\d2rloader\plugins\`.
 3. Copy the `StackablePotions` folder into D2RMM's `mods` folder. Enable it,
    choose your settings, and click **Install Mods**.
